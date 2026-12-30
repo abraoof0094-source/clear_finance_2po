@@ -78,3 +78,8 @@ coverage/
 !**/ios/**/default.mode2v3
 !**/ios/**/default.pbxuser
 !**/ios/**/default.perspectivev3
+
+# Personal finance data: never commit
+clear_finance_backup_*.json
+clear_finance_report_*.csv
+financial-profile.md

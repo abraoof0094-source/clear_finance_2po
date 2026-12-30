@@ -19,7 +19,8 @@ class CurrencyFormat {
         : (amount % 1 == 0 ? 0 : 2);
 
     final formatter = NumberFormat.currency(
-      locale: 'en_US',      // keep standard grouping 1,000.00
+      // Rupees group in lakhs (1,25,000), everything else in thousands.
+      locale: prefs.currencyCode == 'INR' ? 'en_IN' : 'en_US',
       symbol: '$symbol ',   // symbol plus space, e.g. "₹ "
       decimalDigits: decimalDigits,
     );

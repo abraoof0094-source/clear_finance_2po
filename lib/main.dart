@@ -54,9 +54,10 @@ class ClearFinanceApp extends StatelessWidget {
           themeMode: themeProvider.themeMode,
           theme: AppTheme.lightTheme,
           darkTheme: AppTheme.darkTheme,
-          home: const AppLockGate(
-            child: _RootDecider(),
-          ),
+          // Above the navigator, so the lock covers every screen
+          builder: (context, child) =>
+              AppLockGate(child: child ?? const SizedBox.shrink()),
+          home: const _RootDecider(),
         );
       },
     );

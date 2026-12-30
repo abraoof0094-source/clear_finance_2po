@@ -59,7 +59,7 @@ class _AddTransactionSheetState extends State<AddTransactionSheet>
 
     if (widget.transactionToEdit != null) {
       final tx = widget.transactionToEdit!;
-      _rawAmount = tx.amount.toStringAsFixed(0);
+      _rawAmount = tx.amount.toStringAsFixed(tx.amount % 1 == 0 ? 0 : 2);
       _noteController.text = tx.note ?? '';
       _selectedDate = tx.date;
       _selectedBucket = tx.categoryBucket;
@@ -949,7 +949,7 @@ class _AddTransactionSheetState extends State<AddTransactionSheet>
     final tx = TransactionModel(
       id: isEditing
           ? widget.transactionToEdit!.id
-          : DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          : finance.newTransactionId(),
       amount: amount,
       type: type,
       categoryId: cat.id,
@@ -963,11 +963,22 @@ class _AddTransactionSheetState extends State<AddTransactionSheet>
       recurringRuleId: finalRecurringRuleId,
     );
 
-    if (isEditing) {
-      finance.updateTransaction(tx);
-    } else {
-      finance.addTransaction(tx);
+    try {
+      if (isEditing) {
+        await finance.updateTransaction(tx);
+      } else {
+        await finance.addTransaction(tx);
+      }
+    } catch (e) {
+      debugPrint('Saving the transaction failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Couldn't save. Please try again.")),
+        );
+      }
+      return;
     }
+    if (!mounted) return;
 
     widget.onSave(tx, isEditing: isEditing);
 

@@ -10,6 +10,7 @@ import '../models/forecast_item.dart';
 import '../models/recurring_pattern.dart';
 import '../services/database_service.dart';
 import '../data/default_categories.dart';
+import '../utils/financial_math.dart';
 
 class SystemNotification {
   final String id;
@@ -41,6 +42,12 @@ class FinanceProvider extends ChangeNotifier {
   List<TransactionModel> _transactions = [];
   List<ForecastItem> _forecastItems = [];
 
+  /// How much each goal/loan transaction really moved its balance
+  /// (transaction id → amount), so that deleting or editing it undoes exactly
+  /// that. Kept in SharedPreferences.
+  static const String _appliedAmountsKey = 'forecast_applied_amounts';
+  Map<int, double> _appliedAmounts = {};
+
   bool _isLoading = true;
 
   // Home banner message for recurring match
@@ -53,6 +60,7 @@ class FinanceProvider extends ChangeNotifier {
   List<CategoryModel> get categories => _categories;
   List<TransactionModel> get transactions => _transactions;
   List<ForecastItem> get forecastItems => _forecastItems;
+  Map<int, double> get appliedAmounts => Map.unmodifiable(_appliedAmounts);
   bool get isLoading => _isLoading;
 
   String? get lastRecurringMatchMessage => _lastRecurringMatchMessage;
@@ -152,6 +160,9 @@ class FinanceProvider extends ChangeNotifier {
         await _addDefaultCategories();
       }
 
+      await _loadAppliedAmounts();
+      await _repairInvestmentLiabilities();
+
       // CHECK RECURRING TRANSACTIONS
       await processRecurringTransactions();
     } catch (e) {
@@ -176,72 +187,103 @@ class FinanceProvider extends ChangeNotifier {
 
     if (patterns.isEmpty) return;
 
-    int createdCount = 0;
+    final created = <TransactionModel>[];
+    int nextId = newTransactionId();
 
     await _isar.writeTxn(() async {
       for (var pattern in patterns) {
-        // 1. Create the Transaction
-        if (pattern.autoLog) {
-          final newTx = TransactionModel(
-            id: DateTime.now().millisecondsSinceEpoch + createdCount,
-            amount: pattern.amount,
-            type: pattern.categoryBucket == CategoryBucket.income
-                ? TransactionType.income
-                : TransactionType.expense,
-            date: pattern.nextDueDate,
-            categoryName: pattern.name,
-            categoryIcon: pattern.emoji,
-            categoryBucket: pattern.categoryBucket,
-            categoryId: pattern.categoryId,
-            note: 'Auto-recurring: ${pattern.name}',
-            recurringRuleId: pattern.id, // LINK GENERATED TX TO RULE
-          );
+        // Catch up on every period missed since the app was last opened
+        while (pattern.nextDueDate.isBefore(now)) {
+          // 1. Create the Transaction
+          if (pattern.autoLog) {
+            final newTx = TransactionModel(
+              id: nextId++,
+              amount: pattern.amount,
+              type: _typeForBucket(pattern.categoryBucket),
+              date: pattern.nextDueDate,
+              categoryName: pattern.name,
+              categoryIcon: pattern.emoji,
+              categoryBucket: pattern.categoryBucket,
+              categoryId: pattern.categoryId,
+              note: 'Auto-recurring: ${pattern.name}',
+              recurringRuleId: pattern.id, // LINK GENERATED TX TO RULE
+            );
 
-          await _isar.transactionModels.put(newTx);
-          _transactions.insert(0, newTx);
-          createdCount++;
+            await _isar.transactionModels.put(newTx);
+            created.add(newTx);
+          }
 
-          // 🔔 log notification per auto-logged transaction
-          addSystemNotification(
-            title: 'Auto‑logged subscription',
-            message:
-            '${pattern.name} (₹${pattern.amount.toStringAsFixed(0)}/mo) was logged for today.',
+          // 2. Advance the Next Due Date
+          pattern.nextDueDate = calculateNextDate(
+            pattern.nextDueDate,
+            pattern.frequency,
+            preferredDay: pattern.startDate.day,
           );
         }
-
-        // 2. Advance the Next Due Date
-        pattern.nextDueDate =
-            calculateNextDate(pattern.nextDueDate, pattern.frequency);
         await _isar.recurringPatterns.put(pattern);
       }
     });
 
-    if (createdCount > 0) {
+    for (final tx in created) {
+      _transactions.insert(0, tx);
+      if (_isForecastRelated(tx)) {
+        await _applyTransactionEffect(tx);
+      }
+
+      // 🔔 log notification per auto-logged transaction
+      addSystemNotification(
+        title: 'Auto‑logged subscription',
+        message:
+        '${tx.categoryName} (₹${tx.amount.toStringAsFixed(0)}) was logged for '
+            '${tx.date.day}/${tx.date.month}/${tx.date.year}.',
+      );
+    }
+
+    if (created.isNotEmpty) {
       _transactions.sort((a, b) => b.date.compareTo(a.date));
-      debugPrint("🤖 Auto-logged $createdCount recurring transactions.");
+      debugPrint("🤖 Auto-logged ${created.length} recurring transactions.");
     }
 
     notifyListeners();
   }
 
-  /// Helper to calculate the next occurrence date
-  DateTime calculateNextDate(DateTime current, RecurrenceFrequency freq) {
+  /// A transaction id that is not used yet.
+  int newTransactionId() {
+    final int highest = _transactions.fold(0, (m, t) => max(m, t.id));
+    return max(DateTime.now().millisecondsSinceEpoch, highest + 1);
+  }
+
+  TransactionType _typeForBucket(CategoryBucket bucket) {
+    switch (bucket) {
+      case CategoryBucket.income:
+        return TransactionType.income;
+      case CategoryBucket.invest:
+        return TransactionType.investment;
+      default:
+        return TransactionType.expense;
+    }
+  }
+
+  /// Helper to calculate the next occurrence date.
+  ///
+  /// [preferredDay] is the day the rule started on, so that a bill due on the
+  /// 31st returns to the 31st after a shorter month.
+  DateTime calculateNextDate(
+      DateTime current,
+      RecurrenceFrequency freq, {
+        int? preferredDay,
+      }) {
     switch (freq) {
       case RecurrenceFrequency.daily:
-        return current.add(const Duration(days: 1));
+        return DateTime(current.year, current.month, current.day + 1);
       case RecurrenceFrequency.weekly:
-        return current.add(const Duration(days: 7));
+        return DateTime(current.year, current.month, current.day + 7);
       case RecurrenceFrequency.monthly:
-      // Smart monthly add (handles Jan 31 -> Feb 28)
-        var newDate = DateTime(current.year, current.month + 1, current.day);
-        if (newDate.month != (current.month + 1) % 12 &&
-            newDate.day != current.day) {
-          // If we jumped a month (e.g. Jan 31 -> Mar 3), backtrack to end of Feb
-          return DateTime(current.year, current.month + 2, 0);
-        }
-        return newDate;
+        return FinancialMath.addMonthsSafe(current, 1,
+            preferredDay: preferredDay);
       case RecurrenceFrequency.yearly:
-        return DateTime(current.year + 1, current.month, current.day);
+        return FinancialMath.addMonthsSafe(current, 12,
+            preferredDay: preferredDay);
     }
   }
 
@@ -306,17 +348,21 @@ class FinanceProvider extends ChangeNotifier {
     TransactionModel? oldTx;
     if (oldTxIndex != -1) oldTx = _transactions[oldTxIndex];
 
+    // putById replaces the record with this id. A plain put would try to
+    // insert a second one and fail on the unique index.
+    // Saved first, so that a failed save leaves the balances alone.
+    await _isar.writeTxn(() async {
+      await _isar.transactionModels.putById(tx);
+    });
+
     // Revert old effect
     if (oldTx != null && _isForecastRelated(oldTx)) {
       await _revertTransactionEffect(oldTx);
     }
 
-    await _isar.writeTxn(() async {
-      await _isar.transactionModels.put(tx);
-    });
-
     if (oldTxIndex != -1) {
       _transactions[oldTxIndex] = tx;
+      _transactions.sort((a, b) => b.date.compareTo(a.date));
     }
 
     // Apply new effect
@@ -357,7 +403,7 @@ class FinanceProvider extends ChangeNotifier {
 
   Future<void> updateCategory(CategoryModel cat) async {
     await _isar.writeTxn(() async {
-      await _isar.categoryModels.put(cat);
+      await _isar.categoryModels.putById(cat);
     });
     final index = _categories.indexWhere((c) => c.id == cat.id);
     if (index != -1) {
@@ -384,7 +430,7 @@ class FinanceProvider extends ChangeNotifier {
     await _isar.writeTxn(() async {
       for (int i = 0; i < newOrder.length; i++) {
         final cat = newOrder[i].copyWith(sortOrder: i);
-        await _isar.categoryModels.put(cat);
+        await _isar.categoryModels.putById(cat);
       }
     });
   }
@@ -422,7 +468,7 @@ class FinanceProvider extends ChangeNotifier {
 
   Future<void> updateForecastItem(ForecastItem item) async {
     await _isar.writeTxn(() async {
-      await _isar.forecastItems.put(item);
+      await _isar.forecastItems.putById(item);
     });
     final index = _forecastItems.indexWhere((i) => i.id == item.id);
     if (index != -1) {
@@ -462,121 +508,166 @@ class FinanceProvider extends ChangeNotifier {
   }
 
   Future<void> _applyTransactionEffect(TransactionModel tx) async {
-    await _modifyForecastBalance(tx, isRevert: false);
+    await _applyToForecast(tx);
   }
 
   Future<void> _revertTransactionEffect(TransactionModel tx) async {
-    await _modifyForecastBalance(tx, isRevert: true);
+    await _revertFromForecast(tx);
   }
 
-  Future<void> _modifyForecastBalance(TransactionModel tx,
-      {required bool isRevert}) async {
-    // 1. Find the item
-    ForecastItem? item;
-    if (tx.categoryId != null) {
-      try {
-        item =
-            _forecastItems.firstWhere((f) => f.categoryId == tx.categoryId);
-      } catch (_) {}
-    }
+  ForecastItem? _forecastItemFor(TransactionModel tx) {
+    if (tx.categoryId == null) return null;
+    final index =
+    _forecastItems.indexWhere((f) => f.categoryId == tx.categoryId);
+    return index == -1 ? null : _forecastItems[index];
+  }
 
-    // Auto-create if missing (and not reverting)
-    if (item == null && !isRevert) {
-      // Find category first
-      final cat = _categories.firstWhere(
-              (c) => c.id == tx.categoryId,
-          orElse: () => CategoryModel(
-              id: 0,
-              name: tx.categoryName,
-              icon: tx.categoryIcon,
-              bucket: tx.categoryBucket,
-              isDefault: false));
+  Future<void> _applyToForecast(TransactionModel tx) async {
+    final item = _forecastItemFor(tx);
 
-      if (cat.id == 0) return;
+    if (item == null) {
+      // A payment on a debt with no plan says nothing about what is still
+      // owed, so only goals and investments get a plan of their own.
+      if (tx.categoryBucket == CategoryBucket.liability) return;
 
-      final forecastType = tx.categoryBucket == CategoryBucket.goal
-          ? ForecastType.goalTarget
-          : ForecastType.debtSimple;
-      final newItem = ForecastItem(
-        id: DateTime.now().millisecondsSinceEpoch.toString(),
+      final catIndex = _categories.indexWhere((c) => c.id == tx.categoryId);
+      if (catIndex == -1) return;
+      final cat = _categories[catIndex];
+
+      await _recordApplied(tx.id, tx.amount);
+      await addForecastItem(ForecastItem(
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
         name: cat.name,
         icon: cat.icon,
-        type: forecastType,
+        type: ForecastType.goalTarget,
         currentOutstanding: tx.amount,
         targetAmount: tx.amount,
-        interestRate: 0,
-        monthlyEmiOrContribution: 0,
-        billingDay: 1,
         colorValue: _pickNextForecastColor().value,
         categoryId: cat.id,
-      );
-      await addForecastItem(newItem);
+      ));
       return;
     }
 
+    if (item.isLiability) {
+      double change = tx.amount;
+      if (item.type != ForecastType.debtSimple) {
+        change = FinancialMath.principalPortion(
+          outstanding: item.currentOutstanding,
+          annualRatePercent: item.interestRate,
+          payment: tx.amount,
+          priorPayments: _getPriorPaymentsThisMonth(item.categoryId!, tx),
+        );
+      }
+      change = min(change, item.currentOutstanding);
+      await _recordApplied(tx.id, change);
+      await updateForecastItem(item.copyWith(
+          currentOutstanding: item.currentOutstanding - change));
+    } else {
+      await _recordApplied(tx.id, tx.amount);
+      await updateForecastItem(item.copyWith(
+          currentOutstanding: item.currentOutstanding + tx.amount));
+    }
+  }
+
+  Future<void> _revertFromForecast(TransactionModel tx) async {
+    final item = _forecastItemFor(tx);
+    double? change = _appliedAmounts[tx.id];
+    if (change != null) {
+      _appliedAmounts.remove(tx.id);
+      await _saveAppliedAmounts();
+    }
     if (item == null) return;
 
-    // 2. Calculate Principal Portion
-    double effectivePrincipalChange = tx.amount;
+    if (change == null) {
+      // Saved by an older version of the app, which kept no record.
+      // Auto-logged ones never changed the balance, so there is nothing to undo.
+      if ((tx.note ?? '').startsWith('Auto-recurring:')) return;
 
-    if (item.isLiability &&
-        item.type != ForecastType.debtSimple &&
-        !isRevert) {
-      final double monthlyRate = (item.interestRate / 100) / 12;
-      final double approxInterest = item.currentOutstanding * monthlyRate;
-      final double minRange = approxInterest * 0.8;
-      final double maxRange = approxInterest * 1.2;
-
-      final priorPayments =
-      _getPriorPaymentsThisMonth(item.categoryId!, tx);
-      final bool isInterestAlreadySatisfied =
-          priorPayments >= minRange;
-
-      if (!isInterestAlreadySatisfied) {
-        if (tx.amount >= minRange && tx.amount <= maxRange) {
-          effectivePrincipalChange = 0; // It's just interest
-        } else if (tx.amount > maxRange) {
-          effectivePrincipalChange = tx.amount - approxInterest;
-        } else {
-          effectivePrincipalChange = 0;
-        }
+      change = tx.amount;
+      if (item.isLiability && item.type != ForecastType.debtSimple) {
+        change = FinancialMath.estimateAppliedPrincipal(
+          outstandingAfter: item.currentOutstanding,
+          annualRatePercent: item.interestRate,
+          payment: tx.amount,
+          priorPayments: _getPriorPaymentsThisMonth(item.categoryId!, tx,
+              onlyEarlier: true),
+        );
       }
     }
 
-    // 3. Update Balance
-    ForecastItem updatedItem = item;
-    if (item.isLiability) {
-      if (isRevert) {
-        updatedItem = item.copyWith(
-            currentOutstanding:
-            item.currentOutstanding + effectivePrincipalChange);
-      } else {
-        final newBal =
-            item.currentOutstanding - effectivePrincipalChange;
-        updatedItem = item.copyWith(
-            currentOutstanding: newBal < 0 ? 0 : newBal);
-      }
-    } else {
-      if (isRevert) {
-        final newBal = item.currentOutstanding - tx.amount;
-        updatedItem = item.copyWith(
-            currentOutstanding: newBal < 0 ? 0 : newBal);
-      } else {
-        updatedItem = item.copyWith(
-            currentOutstanding: item.currentOutstanding + tx.amount);
-      }
-    }
+    final double newBalance = item.isLiability
+        ? item.currentOutstanding + change
+        : max(0.0, item.currentOutstanding - change);
+    await updateForecastItem(item.copyWith(currentOutstanding: newBalance));
+  }
 
-    await updateForecastItem(updatedItem);
+  Future<void> _loadAppliedAmounts() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_appliedAmountsKey);
+    if (raw == null) {
+      _appliedAmounts = {};
+      return;
+    }
+    final Map<String, dynamic> decoded = json.decode(raw);
+    _appliedAmounts = decoded
+        .map((id, amount) => MapEntry(int.parse(id), (amount as num).toDouble()));
+  }
+
+  Future<void> _saveAppliedAmounts() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _appliedAmountsKey,
+      json.encode(_appliedAmounts.map((id, amount) => MapEntry('$id', amount))),
+    );
+  }
+
+  Future<void> _recordApplied(int txId, double amount) async {
+    _appliedAmounts[txId] = amount;
+    await _saveAppliedAmounts();
+  }
+
+  /// Older versions turned the first PPF/FD/SIP deposit into a debt.
+  /// Turns those back into savings that hold the total deposited.
+  Future<void> _repairInvestmentLiabilities() async {
+    final investIds = _categories
+        .where((c) => c.bucket == CategoryBucket.invest)
+        .map((c) => c.id)
+        .toSet();
+    final wrong = _forecastItems
+        .where((f) => f.isLiability && investIds.contains(f.categoryId))
+        .toList();
+    if (wrong.isEmpty) return;
+
+    for (final item in wrong) {
+      final deposits =
+      _transactions.where((t) => t.categoryId == item.categoryId).toList();
+      final double total = deposits.fold(0.0, (sum, t) => sum + t.amount);
+      for (final t in deposits) {
+        _appliedAmounts[t.id] = t.amount;
+      }
+
+      final fixed = item.copyWith(
+        type: ForecastType.goalTarget,
+        currentOutstanding: total,
+        targetAmount: max(total, item.targetAmount),
+      );
+      await _isar.writeTxn(() async {
+        await _isar.forecastItems.putById(fixed);
+      });
+      _forecastItems[_forecastItems.indexOf(item)] = fixed;
+    }
+    await _saveAppliedAmounts();
   }
 
   double _getPriorPaymentsThisMonth(
-      int categoryId, TransactionModel currentTx) {
+      int categoryId, TransactionModel currentTx,
+      {bool onlyEarlier = false}) {
     final now = currentTx.date;
     return _transactions
         .where((t) =>
     t.categoryId == categoryId &&
         t.id != currentTx.id &&
+        (!onlyEarlier || t.id < currentTx.id) &&
         t.date.year == now.year &&
         t.date.month == now.month)
         .fold(0.0, (sum, t) => sum + t.amount);
@@ -630,44 +721,88 @@ class FinanceProvider extends ChangeNotifier {
   double get totalExpenses => _transactions
       .where((t) => t.type == TransactionType.expense)
       .fold(0.0, (sum, t) => sum + t.amount);
-  double get totalBalance => totalIncome - totalExpenses;
+  double get totalInvestments => _transactions
+      .where((t) => t.type == TransactionType.investment)
+      .fold(0.0, (sum, t) => sum + t.amount);
+
+  /// Money left in hand: what came in, less what was spent or invested.
+  double get totalBalance => totalIncome - totalExpenses - totalInvestments;
 
   // ─── SAFE TO SPEND ───
-  double get safeToSpend {
+  /// Money in hand less this month's planned bills that are not paid yet.
+  ///
+  /// The balance carries over from earlier months, so a salary paid on the
+  /// 30th still counts on the 1st.
+  double get safeToSpend => totalBalance - pendingBills;
+
+  /// What is left to pay this month on categories with a monthly plan.
+  double get pendingBills {
     final now = DateTime.now();
-    // 1. Calculate Income (Salary, Bonus)
-    final income = _transactions
-        .where((t) =>
-    t.date.month == now.month &&
-        t.date.year == now.year &&
-        t.type == TransactionType.income)
-        .fold(0.0, (sum, t) => sum + t.amount);
-
-    // 2. Calculate "Already Spent" (Any expense transaction made this month)
-    final spent = _transactions
-        .where((t) =>
-    t.date.month == now.month &&
-        t.date.year == now.year &&
-        t.type == TransactionType.expense)
-        .fold(0.0, (sum, t) => sum + t.amount);
-
-    // 3. Subtract Mandates (Fixed bills that MUST be paid, e.g. Rent, Utilities)
-    double pendingMandates = 0.0;
-    for (var cat in _categories
-        .where((c) => c.isMandate && (c.monthlyMandate ?? 0) > 0)) {
-      final spentOnThisCat = _transactions
+    double pending = 0.0;
+    for (var cat in _categories.where((c) =>
+        c.bucket != CategoryBucket.income &&
+        c.isMandate &&
+        (c.monthlyMandate ?? 0) > 0)) {
+      final paid = _transactions
           .where((t) =>
-      t.categoryId == cat.id &&
-          t.date.month == now.month &&
-          t.date.year == now.year)
+              t.categoryId == cat.id &&
+              t.date.month == now.month &&
+              t.date.year == now.year)
           .fold(0.0, (sum, t) => sum + t.amount);
-
-      if (spentOnThisCat < cat.monthlyMandate!) {
-        pendingMandates += (cat.monthlyMandate! - spentOnThisCat);
-      }
+      pending += max(0.0, cat.monthlyMandate! - paid);
     }
+    return pending;
+  }
 
-    return income - spent - pendingMandates;
+  // ─── BACKUP ───
+
+  Future<List<RecurringPattern>> getRecurringPatterns() =>
+      _isar.recurringPatterns.where().findAll();
+
+  /// Merges a backup into the database in one step: either all of it is
+  /// restored or nothing changes. Records with the same id are replaced.
+  /// Balances come from the backup, so transactions are not applied again.
+  Future<void> restoreBackup({
+    required List<CategoryModel> categories,
+    required List<TransactionModel> transactions,
+    required List<ForecastItem> forecastItems,
+    required List<RecurringPattern> recurringPatterns,
+    required Map<int, double> appliedAmounts,
+  }) async {
+    await _isar.writeTxn(() async {
+      await _isar.categoryModels.putAllById(categories);
+      await _isar.forecastItems.putAllById(forecastItems);
+
+      // Rule ids are per device, so a rule may get a new one here.
+      final existing = await _isar.recurringPatterns.where().findAll();
+      final newRuleIds = <int, int>{};
+      for (final rule in recurringPatterns) {
+        final backupId = rule.id;
+        final same = existing.where((e) =>
+            e.name == rule.name &&
+            e.categoryId == rule.categoryId &&
+            e.amount == rule.amount &&
+            e.frequency == rule.frequency);
+        if (same.isNotEmpty) {
+          newRuleIds[backupId] = same.first.id;
+          continue;
+        }
+        if (existing.any((e) => e.id == backupId)) {
+          rule.id = Isar.autoIncrement;
+        }
+        newRuleIds[backupId] = await _isar.recurringPatterns.put(rule);
+      }
+
+      await _isar.transactionModels.putAllById(transactions
+          .map((t) => t.recurringRuleId == null
+              ? t
+              : t.withRecurringRule(newRuleIds[t.recurringRuleId]))
+          .toList());
+    });
+
+    _appliedAmounts.addAll(appliedAmounts);
+    await _saveAppliedAmounts();
+    await loadData();
   }
 
   // ─── DATA MIGRATION ───

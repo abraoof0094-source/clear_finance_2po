@@ -783,7 +783,7 @@ class _HomeScreenState extends State<HomeScreen> {
       bool hasAnyData,
       List<Color> gradientColors,
       ) {
-    final safe = provider.totalBalance;
+    final safe = provider.safeToSpend;
     final now = DateTime.now();
     final daysInMonth = DateTime(now.year, now.month + 1, 0).day;
     final daysRemaining = daysInMonth - now.day + 1;
@@ -892,7 +892,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        "Total available",
+                        "After unpaid bills",
                         style: TextStyle(
                           color: secondaryText.withOpacity(0.7),
                           fontSize: 11,
