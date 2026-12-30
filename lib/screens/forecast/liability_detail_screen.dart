@@ -11,6 +11,7 @@ import '../../models/category_model.dart';
 import '../../providers/finance_provider.dart';
 import '../../widgets/add_forecast_item_dialog.dart';
 import '../../utils/currency_format.dart';
+import '../../utils/financial_math.dart';
 
 class LiabilityDetailScreen extends StatefulWidget {
   final ForecastItem item;
@@ -31,17 +32,6 @@ class _LiabilityDetailScreenState extends State<LiabilityDetailScreen> {
     // Fix: Ensure we divide by 100 before ceiling, then multiply back
     double startValue = max(widget.item.monthlyEmiOrContribution, monthlyInterest);
     _plannerMonthlyPayment = (startValue / 100).ceil() * 100.0;
-  }
-
-  int _calculateMonthsToPayOff(double totalDebt, double monthlyRate, double monthlyPayment) {
-    if (monthlyPayment <= (totalDebt * monthlyRate)) return 999;
-    try {
-      final numerator = -log(1 - (monthlyRate * totalDebt) / monthlyPayment);
-      final denominator = log(1 + monthlyRate);
-      return (numerator / denominator).ceil();
-    } catch (_) {
-      return 999;
-    }
   }
 
   String _formatMonthsToText(int months) {
@@ -195,7 +185,7 @@ class _LiabilityDetailScreenState extends State<LiabilityDetailScreen> {
     // 4. Divisions: Ensure exactly 1 step per 100 units
     final int divisions = max(1, (plannerMax - plannerMin) ~/ 100);
 
-    final int projectedMonths = _calculateMonthsToPayOff(item.currentOutstanding, monthlyInterestRate, _plannerMonthlyPayment);
+    final int projectedMonths = FinancialMath.calculateMonthsToPayOff(item.currentOutstanding, item.interestRate, _plannerMonthlyPayment);
     final DateTime? projectedDate = projectedMonths < 999 ? DateTime(now.year, now.month + projectedMonths, now.day) : null;
     final double progress = item.targetAmount > 0 ? (item.targetAmount - item.currentOutstanding) / item.targetAmount : 0.0;
 

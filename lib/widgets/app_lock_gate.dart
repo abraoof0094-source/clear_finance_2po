@@ -18,16 +18,25 @@ class _AppLockGateState extends State<AppLockGate>
   bool _authenticated = false;
   bool _isAuthenticating = false;
 
+  /// Leaving the app for longer than this locks it again. Short trips, such
+  /// as picking a backup file, do not.
+  static const _lockAfter = Duration(seconds: 30);
+  DateTime? _leftAt;
+
+  late final PreferencesProvider _prefs;
+  bool _wasLockEnabled = false;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
 
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final prefs = context.read<PreferencesProvider>();
-      prefs.addListener(_onPrefsChanged);
+    _prefs = context.read<PreferencesProvider>();
+    _prefs.addListener(_onPrefsChanged);
+    _wasLockEnabled = _prefs.isAppLockEnabled;
 
-      if (prefs.isAppLockEnabled) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_prefs.isAppLockEnabled) {
         _authenticate(); // auto‑prompt at app start
       } else {
         if (!mounted) return;
@@ -38,9 +47,12 @@ class _AppLockGateState extends State<AppLockGate>
 
   void _onPrefsChanged() {
     if (!mounted) return;
-    final prefs = context.read<PreferencesProvider>();
+    // Other settings also land here: act only when the lock itself changed.
+    final isEnabled = _prefs.isAppLockEnabled;
+    if (isEnabled == _wasLockEnabled) return;
+    _wasLockEnabled = isEnabled;
 
-    if (!prefs.isAppLockEnabled) {
+    if (!isEnabled) {
       setState(() => _authenticated = true);
     } else {
       setState(() => _authenticated = false);
@@ -91,18 +103,26 @@ class _AppLockGateState extends State<AppLockGate>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final prefs = context.read<PreferencesProvider>();
-    if (!prefs.isAppLockEnabled || !mounted) return;
+    // The unlock prompt itself can pause and resume the app.
+    if (!mounted || !_prefs.isAppLockEnabled || _isAuthenticating) return;
 
-    if (state == AppLifecycleState.resumed && !_authenticated) {
-      _authenticate(); // auto‑prompt on resume
+    if (state == AppLifecycleState.paused) {
+      _leftAt = DateTime.now();
+    } else if (state == AppLifecycleState.resumed) {
+      final leftAt = _leftAt;
+      _leftAt = null;
+      if (leftAt != null && DateTime.now().difference(leftAt) >= _lockAfter) {
+        FocusManager.instance.primaryFocus?.unfocus();
+        setState(() => _authenticated = false);
+      }
+      if (!_authenticated) _authenticate(); // auto‑prompt on resume
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    context.read<PreferencesProvider>().removeListener(_onPrefsChanged);
+    _prefs.removeListener(_onPrefsChanged);
     super.dispose();
   }
 
@@ -110,12 +130,19 @@ class _AppLockGateState extends State<AppLockGate>
   Widget build(BuildContext context) {
     final prefs = context.watch<PreferencesProvider>();
 
-    // 1. If Lock is OFF or user is ALREADY authenticated -> Show the App
-    if (!prefs.isAppLockEnabled || _authenticated) {
-      return widget.child;
-    }
+    // The app stays underneath while locked, so unlocking returns to the same
+    // screen with nothing typed lost.
+    final isLocked = prefs.isAppLockEnabled && !_authenticated;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ExcludeSemantics(excluding: isLocked, child: widget.child),
+        if (isLocked) Positioned.fill(child: _buildLockScreen(context)),
+      ],
+    );
+  }
 
-    // 2. If Locked -> Show "Locked" Screen with a Button
+  Widget _buildLockScreen(BuildContext context) {
     final theme = Theme.of(context);
     final onBg = theme.colorScheme.onSurface;
 

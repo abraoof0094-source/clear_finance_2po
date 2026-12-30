@@ -16,6 +16,9 @@ class FinancialMath {
     if (principal <= 0) return 0;
     if (emi <= 0) return 999; // Forever
 
+    // Interest-free loan: the formula below would divide by zero.
+    if (rate <= 0) return (principal / emi).ceil();
+
     final monthlyRate = rate / 12 / 100;
 
     final interestCost = principal * monthlyRate;
@@ -74,7 +77,14 @@ class FinancialMath {
   ///
   /// If the original day does not exist in the target month,
   /// it clamps to the last day of that month.
-  static DateTime addMonthsSafe(DateTime date, int monthsToAdd) {
+  ///
+  /// [preferredDay] restores a day that an earlier month had to clamp, so a
+  /// bill due on the 31st goes Jan 31 → Feb 28 → Mar 31, not Mar 28.
+  static DateTime addMonthsSafe(
+      DateTime date,
+      int monthsToAdd, {
+        int? preferredDay,
+      }) {
     final int yearOffset = (date.month - 1 + monthsToAdd) ~/ 12;
     final int newMonthIndex = (date.month - 1 + monthsToAdd) % 12;
     final int newYear = date.year + yearOffset;
@@ -86,7 +96,13 @@ class FinancialMath {
     final int lastDayOfNewMonth =
         firstOfNextMonth.subtract(const Duration(days: 1)).day;
 
-    final int newDay = date.day.clamp(1, lastDayOfNewMonth);
+    final int lastDayOfOldMonth = DateTime(date.year, date.month + 1, 0).day;
+    final bool wasClamped = preferredDay != null &&
+        date.day == lastDayOfOldMonth &&
+        preferredDay > date.day;
+    final int wantedDay = wasClamped ? preferredDay : date.day;
+
+    final int newDay = min(wantedDay, lastDayOfNewMonth);
 
     return DateTime(newYear, newMonth, newDay);
   }
@@ -138,5 +154,39 @@ class FinancialMath {
     final principalPart = emi - monthlyInterest;
     if (principalPart <= 0) return 0;
     return principalPart;
+  }
+
+  /// How much of a loan [payment] reduces the outstanding balance.
+  ///
+  /// The first payments of a month go to interest. Once [priorPayments] have
+  /// covered about 80% of this month's interest, a payment is all principal.
+  static double principalPortion({
+    required double outstanding,
+    required double annualRatePercent,
+    required double payment,
+    required double priorPayments,
+  }) {
+    final interest = calculateMonthlyInterest(outstanding, annualRatePercent);
+    if (priorPayments >= interest * 0.8) return payment;
+    if (payment <= interest * 1.2) return 0;
+    return payment - interest;
+  }
+
+  /// Works out what [principalPortion] was for a payment already made, from
+  /// the balance [outstandingAfter] it. Only for payments saved before the app
+  /// started recording the exact amount.
+  static double estimateAppliedPrincipal({
+    required double outstandingAfter,
+    required double annualRatePercent,
+    required double payment,
+    required double priorPayments,
+  }) {
+    final monthlyRate = annualRatePercent / 12 / 100;
+    final outstandingBefore = (outstandingAfter + payment) / (1 + monthlyRate);
+    // If the payment was only interest, the balance never moved.
+    final interestIfUnmoved = outstandingAfter * monthlyRate;
+    if (priorPayments >= interestIfUnmoved * 0.8) return payment;
+    if (payment <= interestIfUnmoved * 1.2) return 0;
+    return payment - outstandingBefore * monthlyRate;
   }
 }

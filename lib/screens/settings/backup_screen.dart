@@ -13,7 +13,9 @@ import 'package:shared_preferences/shared_preferences.dart'; // For prefs backup
 import '../../models/transaction_model.dart';
 import '../../models/category_model.dart';
 import '../../models/forecast_item.dart';
+import '../../models/recurring_pattern.dart';
 import '../../providers/finance_provider.dart';
+import '../../providers/preferences_provider.dart';
 import '../../services/auth_service.dart';
 
 class BackupScreen extends StatefulWidget {
@@ -24,6 +26,13 @@ class BackupScreen extends StatefulWidget {
 }
 
 class _BackupScreenState extends State<BackupScreen> {
+  // App lock is left out: it depends on the phone.
+  static const _settingsToBackUp = [
+    'currency_code',
+    'currency_symbol',
+    'theme_mode',
+  ];
+
   final AuthService _authService = AuthService();
   bool _isCloudEnabled = false;
   bool _isLoading = false;
@@ -50,23 +59,29 @@ class _BackupScreenState extends State<BackupScreen> {
     final categories = provider.categories.map((c) => c.toJson()).toList();
     final forecastItems = provider.forecastItems.map((f) => f.toJson()).toList();
 
+    final recurring = (await provider.getRecurringPatterns())
+        .map((r) => r.toJson())
+        .toList();
+    final applied = provider.appliedAmounts
+        .map((id, amount) => MapEntry('$id', amount));
+
     // Also backup SharedPreferences (Settings)
     final prefs = await SharedPreferences.getInstance();
     final settings = {};
-    // Only backup critical settings to avoid bloating
-    final keysToSave = ['currency_symbol', 'theme_mode', 'is_app_lock_enabled'];
-    for (var key in keysToSave) {
+    for (var key in _settingsToBackUp) {
       if (prefs.containsKey(key)) {
         settings[key] = prefs.get(key);
       }
     }
 
     return {
-      'version': 2, // Schema version
+      'version': 3, // Schema version
       'timestamp': DateTime.now().toIso8601String(),
       'transactions': transactions,
       'categories': categories,
       'forecast_items': forecastItems,
+      'recurring_patterns': recurring,
+      'applied_amounts': applied,
       'settings': settings,
     };
   }
@@ -74,55 +89,35 @@ class _BackupScreenState extends State<BackupScreen> {
   // Restores data from the JSON map into the Provider (Isar)
   Future<void> _restoreAppData(Map<String, dynamic> data) async {
     final provider = Provider.of<FinanceProvider>(context, listen: false);
+    final preferences = Provider.of<PreferencesProvider>(context, listen: false);
 
-    // 1. Categories
-    if (data['categories'] != null) {
-      final List list = data['categories'];
-      for (var item in list) {
-        // Check if ID exists to avoid duplicates or overwrite
-        final cat = CategoryModel.fromJson(item);
-        // Logic: Try to update if exists, else add.
-        // For simplicity in backup restore, we might just put everything.
-        // But FinanceProvider doesn't expose a raw 'putAll'.
-        // We will loop and add/update.
-        await provider.updateCategory(cat); // Helper that uses 'put' (upsert)
-      }
+    List<T> read<T>(String key, T Function(Map<String, dynamic>) fromJson) {
+      final List list = data[key] ?? [];
+      return list
+          .map((e) => fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
     }
 
-    // 2. Transactions
-    if (data['transactions'] != null) {
-      final List list = data['transactions'];
-      for (var item in list) {
-        final tx = TransactionModel.fromJson(item);
-        await provider.addTransaction(tx); // This might trigger logic, be careful?
-        // Actually, provider.addTransaction runs logic. We might want a "silent restore".
-        // But since we don't have a silent bulk insert exposed yet, let's use what we have.
-        // Ideally, you'd add a 'restoreTransactions' method to FinanceProvider to do bulk insert without logic.
-      }
-    }
+    // Everything is read first, so a damaged file changes nothing.
+    final Map applied = data['applied_amounts'] ?? {};
+    await provider.restoreBackup(
+      categories: read('categories', CategoryModel.fromJson),
+      transactions: read('transactions', TransactionModel.fromJson),
+      forecastItems: read('forecast_items', ForecastItem.fromJson),
+      recurringPatterns: read('recurring_patterns', RecurringPattern.fromJson),
+      appliedAmounts: applied.map((id, amount) =>
+          MapEntry(int.parse(id as String), (amount as num).toDouble())),
+    );
 
-    // 3. Forecast
-    if (data['forecast_items'] != null) {
-      final List list = data['forecast_items'];
-      for (var item in list) {
-        final f = ForecastItem.fromJson(item);
-        await provider.updateForecastItem(f);
-      }
+    // Settings
+    final Map settings = data['settings'] ?? {};
+    final prefs = await SharedPreferences.getInstance();
+    for (final key in _settingsToBackUp) {
+      final value = settings[key];
+      if (value is String) await prefs.setString(key, value);
+      if (value is int) await prefs.setInt(key, value);
     }
-
-    // 4. Settings
-    if (data['settings'] != null) {
-      final Map settings = data['settings'];
-      final prefs = await SharedPreferences.getInstance();
-      settings.forEach((key, value) async {
-        if (value is String) await prefs.setString(key as String, value);
-        if (value is bool) await prefs.setBool(key as String, value);
-        if (value is int) await prefs.setInt(key as String, value);
-      });
-    }
-
-    // Reload UI
-    await provider.loadData();
+    await preferences.refresh();
   }
 
   // ───────── ACTIONS ─────────
@@ -199,7 +194,7 @@ class _BackupScreenState extends State<BackupScreen> {
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Merge Backup?'),
-          content: const Text('This will merge the backup file into your current data. Duplicates may occur if IDs match.'),
+          content: const Text('This will merge the backup file into your current data. Entries that are already here are replaced by the ones in the backup.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
             TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Merge')),

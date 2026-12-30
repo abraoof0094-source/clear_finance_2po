@@ -99,6 +99,24 @@ class TransactionModel {
     );
   }
 
+  /// Same transaction linked to another recurring rule, or to none.
+  /// ([copyWith] cannot clear the link.)
+  TransactionModel withRecurringRule(int? ruleId) {
+    return TransactionModel(
+      isarId: isarId,
+      id: id,
+      amount: amount,
+      type: type,
+      categoryId: categoryId,
+      categoryName: categoryName,
+      categoryIcon: categoryIcon,
+      date: date,
+      note: note,
+      categoryBucket: categoryBucket,
+      recurringRuleId: ruleId,
+    );
+  }
+
   // ─── LEGACY JSON SUPPORT ───
 
   Map<String, dynamic> toJson() {
